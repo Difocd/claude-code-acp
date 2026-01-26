@@ -77,6 +77,12 @@ type Session = {
   cancelled: boolean;
   permissionMode: PermissionMode;
   settingsManager: SettingsManager;
+  // Fields needed for restart
+  cwd: string;
+  mcpServers: Record<string, McpServerConfig>;
+  userProvidedOptions?: Options;
+  disableBuiltInTools: boolean;
+  systemPrompt: Options["systemPrompt"];
 };
 
 type BackgroundTerminal =
@@ -415,6 +421,146 @@ export class ClaudeAcpAgent implements Agent {
     }
     this.sessions[params.sessionId].cancelled = true;
     await this.sessions[params.sessionId].query.interrupt();
+  }
+
+  /**
+   * Restart the query for a specific session.
+   * This interrupts the current query and creates a new one using resume.
+   */
+  async restartQuery(sessionId: string): Promise<void> {
+    const session = this.sessions[sessionId];
+    if (!session) {
+      throw new Error("Session not found");
+    }
+
+    this.logger.log(`[claude-code-acp] Restarting query for session ${sessionId}...`);
+
+    // Interrupt the current query first
+    session.cancelled = true;
+    await session.query.interrupt();
+
+    // Create new input stream
+    const input = new Pushable<SDKUserMessage>();
+
+    // Rebuild options similar to createSession
+    const userProvidedOptions = session.userProvidedOptions;
+    const extraArgs = { ...userProvidedOptions?.extraArgs };
+    // Don't set session-id since we're resuming
+
+    const options: Options = {
+      systemPrompt: session.systemPrompt,
+      settingSources: ["user", "project", "local"],
+      stderr: (err) => this.logger.error(err),
+      ...userProvidedOptions,
+      // Override certain fields that must be controlled by ACP
+      cwd: session.cwd,
+      includePartialMessages: true,
+      mcpServers: { ...(userProvidedOptions?.mcpServers || {}), ...session.mcpServers },
+      extraArgs,
+      allowDangerouslySkipPermissions: !IS_ROOT,
+      permissionMode: session.permissionMode,
+      canUseTool: this.canUseTool(sessionId),
+      executable: process.execPath as any,
+      ...(process.env.CLAUDE_CODE_EXECUTABLE && {
+        pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_EXECUTABLE,
+      }),
+      hooks: {
+        ...userProvidedOptions?.hooks,
+        PreToolUse: [
+          ...(userProvidedOptions?.hooks?.PreToolUse || []),
+          {
+            hooks: [createPreToolUseHook(session.settingsManager, this.logger)],
+          },
+        ],
+        PostToolUse: [
+          ...(userProvidedOptions?.hooks?.PostToolUse || []),
+          {
+            hooks: [createPostToolUseHook(this.logger)],
+          },
+        ],
+      },
+      // Key: resume the same session to preserve conversation history
+      resume: sessionId,
+    };
+
+    // Set up allowed/disallowed tools
+    const allowedTools: string[] = [];
+    const disallowedTools: string[] = [];
+
+    if (!session.disableBuiltInTools) {
+      if (this.clientCapabilities?.fs?.readTextFile) {
+        allowedTools.push(acpToolNames.read);
+        disallowedTools.push("Read");
+      }
+      if (this.clientCapabilities?.fs?.writeTextFile) {
+        disallowedTools.push("Write", "Edit");
+      }
+      if (this.clientCapabilities?.terminal) {
+        allowedTools.push(acpToolNames.bashOutput, acpToolNames.killShell);
+        disallowedTools.push("Bash", "BashOutput", "KillShell");
+      }
+    } else {
+      disallowedTools.push(
+        acpToolNames.read,
+        acpToolNames.write,
+        acpToolNames.edit,
+        acpToolNames.bash,
+        acpToolNames.bashOutput,
+        acpToolNames.killShell,
+        "Read",
+        "Write",
+        "Edit",
+        "Bash",
+        "BashOutput",
+        "KillShell",
+        "Glob",
+        "Grep",
+        "Task",
+        "TodoWrite",
+        "ExitPlanMode",
+        "WebSearch",
+        "WebFetch",
+        "AskUserQuestion",
+        "SlashCommand",
+        "Skill",
+        "NotebookEdit",
+      );
+    }
+
+    if (allowedTools.length > 0) {
+      options.allowedTools = allowedTools;
+    }
+    if (disallowedTools.length > 0) {
+      options.disallowedTools = disallowedTools;
+    }
+
+    // Create new query
+    const q = query({
+      prompt: input,
+      options,
+    });
+
+    // Update session with new query and input
+    session.query = q;
+    session.input = input;
+    session.cancelled = false;
+
+    this.logger.log(`[claude-code-acp] Query restarted for session ${sessionId}`);
+  }
+
+  /**
+   * Restart all active sessions.
+   * Aborts if any session fails to restart.
+   */
+  async restartAllSessions(): Promise<void> {
+    const sessionIds = Object.keys(this.sessions);
+    this.logger.log(`[claude-code-acp] Restarting ${sessionIds.length} session(s)...`);
+
+    for (const sessionId of sessionIds) {
+      await this.restartQuery(sessionId); // Throws on failure, aborts loop
+    }
+
+    this.logger.log(`[claude-code-acp] All sessions restarted`);
   }
 
   async unstable_setSessionModel(
@@ -780,6 +926,12 @@ export class ClaudeAcpAgent implements Agent {
       cancelled: false,
       permissionMode,
       settingsManager,
+      // Fields needed for restart
+      cwd: params.cwd,
+      mcpServers,
+      userProvidedOptions,
+      disableBuiltInTools: params._meta?.disableBuiltInTools === true,
+      systemPrompt,
     };
 
     const availableCommands = await getAvailableSlashCommands(q);
@@ -1199,10 +1351,29 @@ export function streamEventToAcpNotifications(
   }
 }
 
+// Module-level reference for signal handler
+let activeAgent: ClaudeAcpAgent | null = null;
+
 export function runAcp() {
   const input = nodeToWebWritable(process.stdout);
   const output = nodeToWebReadable(process.stdin);
 
   const stream = ndJsonStream(input, output);
-  new AgentSideConnection((client) => new ClaudeAcpAgent(client), stream);
+  new AgentSideConnection((client) => {
+    const agent = new ClaudeAcpAgent(client);
+    activeAgent = agent;
+    return agent;
+  }, stream);
+
+  // Register SIGUSR1 handler for restarting all sessions
+  process.on("SIGUSR1", async () => {
+    if (activeAgent) {
+      console.error("[claude-code-acp] Received SIGUSR1, restarting all sessions...");
+      try {
+        await activeAgent.restartAllSessions();
+      } catch (error) {
+        console.error("[claude-code-acp] Failed to restart sessions:", error);
+      }
+    }
+  });
 }
